@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .control import context, drive, finalize, replay
 from .common import digest, read
-from .session import initialize, locked, stall, submit, worker
+from .session import frozen, initialize, locked, stall, submit, worker
 from .storage import named_run, output_path
 
 
@@ -43,6 +43,10 @@ def main():
         description="Freeze Triton once, then test agent edits through the TTIR file entry.",
     )
     sub = cli.add_subparsers(dest="action", required=True)
+    summary = sub.add_parser(
+        "summarize", help="audit the declared run matrix and aggregate finalized cases"
+    )
+    summary.add_argument("--manifest", type=Path, required=True)
     commands = {
         "init": "measure source and freeze a replayable TTIR baseline",
         "optimize": "initialize a session and run the proposer loop",
@@ -58,7 +62,9 @@ def main():
         p = sub.add_parser(name, help=description, description=description)
         location = p.add_mutually_exclusive_group(required=True)
         location.add_argument("--name", help="session name in the user data directory")
-        location.add_argument("--run", type=Path, help="explicit session directory outside the project")
+        location.add_argument(
+            "--run", type=Path, help="explicit session directory outside the project"
+        )
         if name in ("init", "optimize"):
             p.add_argument("--source", type=Path, required=True)
             p.add_argument("--kernel", help="defaults to the only @jit entry in source")
@@ -67,6 +73,12 @@ def main():
             )
             p.add_argument(
                 "--knowledge-dir", type=Path, help="knowledge cards, sources.json and learned cases"
+            )
+            p.add_argument(
+                "--knowledge-mode",
+                choices=("adaptive", "off", "always"),
+                default="adaptive",
+                help="expose knowledge after a stall (default), never, or from the first proposal",
             )
             p.add_argument("--shape", type=int, nargs="+", required=True)
             p.add_argument(
@@ -98,6 +110,15 @@ def main():
         if name == "replay":
             p.add_argument("--seed", type=int, default=1087)
     a = cli.parse_args()
+    if a.action == "summarize":
+        from .matrix import summarize
+
+        try:
+            result = summarize(a.manifest)
+        except (OSError, ValueError) as error:
+            cli.error(str(error))
+        print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
+        return
     try:
         run = named_run(a.name) if a.name is not None else output_path(a.run)
         if getattr(a, "knowledge_dir", None) is not None:
@@ -168,18 +189,22 @@ def main():
                 dict(pairs=a.pairs, sample_ms=a.sample_ms, min_gain=a.min_gain),
                 a.knowledge_dir,
                 notes,
+                knowledge_mode=a.knowledge_mode,
             )
     if a.action in ("optimize", "drive"):
         result = drive(run, a.agent, a.max_rounds)
-    elif a.action == "verify":
-        verify_dir = run / "verifies"
-        verify_dir.mkdir(exist_ok=True)
-        dest = Path(tempfile.mkdtemp(prefix="cand-", dir=verify_dir))
-        result = worker(run, "verify", dest / "result.json", 55, candidate=a.ttir)
-        result["candidate"] = str(a.ttir)
     else:
         with locked(run):
-            if a.action == "try":
+            if a.action == "verify":
+                frozen(run)
+                verify_dir = run / "verifies"
+                verify_dir.mkdir(exist_ok=True)
+                dest = Path(tempfile.mkdtemp(prefix="cand-", dir=verify_dir))
+                candidate = dest / "candidate.ttir"
+                candidate.write_bytes(a.ttir.read_bytes())
+                result = worker(run, "verify", dest / "result.json", 55, candidate=candidate)
+                result.update(candidate=str(a.ttir), record=str(dest / "result.json"))
+            elif a.action == "try":
                 result = submit(run, a.ttir, a.method)
             elif a.action == "finish":
                 result = finalize(run, a.reason)

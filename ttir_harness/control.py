@@ -2,10 +2,22 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+from time import monotonic
 
-from .common import digest, read, save, write
+from .common import digest, implementation_sha256, read, save, write
 from .report import knowledge_review, render
-from .session import assess, frozen, locked, stall, submit, worker
+from .session import (
+    assess,
+    check_digest,
+    frozen,
+    implementation_status,
+    locked,
+    selected_attempt,
+    selection_binaries,
+    stall,
+    submit,
+    worker,
+)
 from .storage import RULES_DIR, library_path
 
 
@@ -41,43 +53,79 @@ def finalize(run, stop_reason):
     if not state["final"]:
         final_dir = run / "final"
         final_dir.mkdir(exist_ok=True)
+        # A retry keeps diagnostics from interrupted confirmations and cannot reuse a stale error.
+        confirmation = Path(tempfile.mkdtemp(prefix="check-", dir=final_dir))
+        # Reserve a seed above all screen, confirm and port seeds in this session, including
+        # the port sequence used by older releases. Test fallback ancestors on the same input.
+        attempts = len(state["attempts"])
+        seed = max(103 + attempts * 11, 173 + attempts) + 1
         fallbacks = []
+        artifacts = {}
         while True:
             current = run / state["current"]
-            selected = next(
-                (
-                    a
-                    for a in state["attempts"]
-                    if str(Path(a["path"]) / "candidate.ttir") == state["current"]
-                ),
-                None,
-            )
+            selected = selected_attempt(state)
             index = selected["index"] if selected else 0
-            out = final_dir / f"round-{index}.json"
+            out = confirmation / f"round-{index}.json"
             if digest(current) != state["current_hash"]:
                 raise ValueError("selected lineage digest changed")
+            parent_binary, candidate_binary = selection_binaries(run, selected)
+            if selected:
+                parent = run / selected["parent"]
+                check_digest(parent, selected["parent_hash"])
+            else:
+                parent = current
             try:
-                block = worker(
-                    run, "final", out, 809 + index, parent=run / "baseline.ttir", candidate=current
+                block = worker(run, "final", out, seed, parent=parent, candidate=current)
+                metric = assess(
+                    block,
+                    task["policy"]["min_gain"],
+                    task["policy"].get("pairs"),
+                    comparison="parent_and_baseline" if selected else "baseline_control",
                 )
-                metric = assess(block, task["policy"]["min_gain"])
-                if selected is None or metric["passed"]:
-                    break
+                programs = block["programs"]
+                if parent_binary is not None and programs["parent"]["binary"] != parent_binary:
+                    if not selected or parent == run / "baseline.ttir":
+                        raise ValueError("final baseline control did not reproduce its binary")
+                    metric.update(passed=False, reason="final parent binary changed")
+                if candidate_binary is not None and programs["candidate"]["binary"] != candidate_binary:
+                    if selected is None:
+                        raise ValueError("baseline control did not reproduce its binary")
+                    metric.update(passed=False, reason="final candidate binary changed")
+                if selected and programs["candidate"]["binary"] == programs["parent"]["binary"]:
+                    metric.update(passed=False, reason="final candidate reproduced its parent binary")
                 reason = metric
                 record = out
             except RuntimeError:
                 record = out.with_suffix(".error.json")
-                if selected is None or not record.exists() or read(record)["arm"] != "candidate":
+                if selected is None or not record.exists():
                     raise
                 reason = read(record)
+                if reason["arm"] != "candidate" and not (
+                    reason["arm"] == "parent" and parent != run / "baseline.ttir"
+                ):
+                    raise
+            artifacts[str(record.relative_to(run))] = digest(record)
+            if record == out and (selected is None or metric["passed"]):
+                break
             fallbacks.append(dict(round=index, decision=reason, record=str(record.relative_to(run))))
             state.update(current=selected["parent"], current_hash=selected["parent_hash"])
+        fingerprint = implementation_sha256()
+        fingerprints = [fingerprint, read(run / "init.json").get("implementation_sha256")]
+        fingerprints.extend(read(run / name).get("implementation_sha256") for name in artifacts)
+        status = implementation_status(task.get("implementation_sha256"), fingerprints)
+        statuses = {status, *(a.get("implementation_status", "unrecorded") for a in state["attempts"])}
         state["final"] = dict(
             selected_round=index,
             record=str(out.relative_to(run)),
             fallbacks=fallbacks,
             stop_reason=stop_reason,
             decision=metric,
+            seed=seed,
+            artifacts=artifacts,
+            implementation_sha256=fingerprint,
+            implementation_status=next(
+                s for s in ("changed", "unrecorded", "consistent") if s in statuses
+            ),
         )
         save(run / "state.json", state)
         frozen(run)
@@ -88,19 +136,57 @@ def finalize(run, stop_reason):
 
 def replay(run, seed):
     """Rebuild only the frozen file paths and test the selected program on fresh data."""
-    _, state = frozen(run)
+    task, state = frozen(run)
     (run / "replays").mkdir(exist_ok=True)
     dest = Path(tempfile.mkdtemp(prefix=f"seed-{seed}-", dir=run / "replays"))
-    result = worker(run, "replay", dest / "result.json", seed, candidate=run / "optimized.ttir")
-    from .session import ratio
-
+    # Persist the selection before the worker can reveal accuracy or timing for this seed.
+    final = state["final"]
+    save(
+        dest / "request.json",
+        dict(
+            seed=seed,
+            selected_sha256=state["current_hash"],
+            final_record_sha256=digest(run / final["record"]) if final else None,
+        ),
+    )
+    selected = selected_attempt(state)
+    parent = run / selected["parent"] if selected else run / "baseline.ttir"
+    if selected:
+        check_digest(parent, selected["parent_hash"])
+    result = worker(
+        run, "replay", dest / "result.json", seed, parent=parent, candidate=run / "optimized.ttir"
+    )
+    programs = result["programs"]
+    parent_binary, candidate_binary = selection_binaries(run, selected)
+    if (
+        candidate_binary is not None
+        and programs["candidate"]["binary"] != candidate_binary
+        or parent_binary is not None
+        and programs["parent"]["binary"] != parent_binary
+    ):
+        raise ValueError("replay did not reproduce the selected lineage binaries")
+    decision = assess(
+        result,
+        task["policy"]["min_gain"],
+        task["policy"].get("pairs"),
+        comparison="parent_and_baseline" if selected else "baseline_control",
+    )
     frozen(run)  # integrity check: verify nothing changed during the replay worker
-    return dict(
+    summary = dict(
         path=str(dest / "result.json"),
+        result_sha256=digest(dest / "result.json"),
         sha256=state["current_hash"],
         median_us=result["timing"]["median_us"],
-        speedup=ratio(result, "baseline", "candidate"),
+        speedup=decision["cumulative"] if selected else 1.0,
+        observed_ratio=decision["cumulative"],
+        decision=decision,
+        implementation_status=implementation_status(
+            task.get("implementation_sha256"),
+            [implementation_sha256(), result.get("implementation_sha256")],
+        ),
     )
+    save(dest / "summary.json", summary)
+    return summary
 
 
 def drive(run, command, limit):
@@ -112,6 +198,11 @@ def drive(run, command, limit):
             payload = context(run)
             if payload["final"] or len(payload["rounds"]) >= limit:
                 return finalize(run, "round budget reached")
+            planner = run / "planner"
+            planner.mkdir(exist_ok=True)
+            turn = Path(tempfile.mkdtemp(prefix="turn-", dir=planner))
+            save(turn / "context.json", payload)
+        started = monotonic()
         try:
             proc = subprocess.run(
                 command,
@@ -120,7 +211,13 @@ def drive(run, command, limit):
                 stdout=subprocess.PIPE,
             )
         except OSError as error:
+            save(turn / "error.json", dict(reason=str(error), elapsed_s=monotonic() - started))
             raise RuntimeError(f"proposer command failed to start: {' '.join(command)}: {error}")
+        write(turn / "stdout.txt", proc.stdout)
+        save(turn / "invocation.json", dict(
+            executable=Path(command[0]).name, argv_sha256=digest(json.dumps(command)),
+            max_rounds=limit, elapsed_s=monotonic() - started, returncode=proc.returncode,
+        ))
         if proc.returncode:
             raise RuntimeError(
                 f"proposer exited {proc.returncode}: {' '.join(command)}\n{proc.stdout[-2000:]}"
@@ -143,15 +240,15 @@ def drive(run, command, limit):
                 raise ValueError(
                     "session advanced while the proposer was running; request fresh context"
                 )
-            if answer["action"] == "finish":
-                if state["phase"] == "independent":
+            if answer["action"] in ("finish", "stalled"):
+                if (state["phase"] == "independent"
+                        and payload["task"].get("knowledge_mode", "adaptive") == "adaptive"):
                     stall(run, answer["reason"])
-                    continue
-                return finalize(run, answer["reason"])
-            if answer["action"] == "stalled" and state["phase"] == "independent":
-                stall(run, answer["reason"])
+                else:
+                    return finalize(run, answer["reason"])
             elif answer["action"] == "submit":
-                submit(run, Path(answer["ttir"]), Path(answer["method"]))
+                submit(run, Path(answer["ttir"]), Path(answer["method"]),
+                       submission="external_proposer", planner_record=str(turn.relative_to(run)))
             else:
                 raise ValueError("agent must return submit, stalled or finish")
     raise ValueError("agent exceeded its decision budget")

@@ -2,7 +2,7 @@
 
 [中文说明](README.zh-CN.md)
 
-TTIR Harness runs a Triton kernel on an accelerator, freezes its Triton IR (TTIR) and evaluates edits to that IR on the same input shape. Each candidate is compared with its parent and with the original file baseline. A run produces `optimized.ttir`, a report with raw timings and, when verified, an equivalent Triton source implementation.
+TTIR Harness runs a Triton kernel on an accelerator, freezes its Triton IR (TTIR) and evaluates edits to that IR on the same input shape. Each candidate is compared with its parent and with the original file baseline. A run produces `optimized.ttir` and a report linked to raw timings. A submitted Triton source port is published when it passes the case oracle. The report records whether it compiled to identical machine code.
 
 ## Install
 
@@ -13,7 +13,7 @@ python -m pip install .
 ttir-harness --help
 ```
 
-The CLI and CPU tests use the Python standard library. Device runs additionally need PyTorch, NumPy, Triton and a working accelerator toolchain in the same environment. On Ascend use a compatible `torch_npu` and Ascend-enabled Triton distribution. This project has been exercised on Ascend 910C. The CUDA path is implemented and awaits device validation. Automated proposals use a configured Codex CLI by default. You can also use a custom proposer or submit TTIR directly.
+The CLI and core CPU tests use the Python standard library. Device runs additionally need PyTorch, NumPy, Triton and a working accelerator toolchain in the same environment. On Ascend use a compatible `torch_npu` and Ascend-enabled Triton distribution. The original harness was exercised on Ascend 910C. The current CUDA protocol has been exercised on an NVIDIA H100 with Triton 3.7.0. Automated proposals use a configured Codex CLI by default. You can also use a custom proposer or submit TTIR directly.
 
 ## First run
 
@@ -51,6 +51,10 @@ Within a run, `source_baseline.json` contains the original timing; `rounds/` con
 - `context` exposes the parent TTIR, its hash, shape and measured feedback. After a stall it adds built-in rules, the personal library and prior observations from that run.
 - `try --ttir candidate.ttir --method method.json` validates an edit and measures it in fresh device processes. The default requires two paired blocks to clear the gain floor and measured noise. `stalled --reason …` opens knowledge-assisted planning. Two consecutive unpromoted attempts also trigger it.
 - `finish --reason …` independently rechecks the selected lineage and can fall back. `drive` resumes automated planning. Supply `--agent COMMAND [ARGS…]` last to use another proposer. The command receives context JSON on stdin and returns one JSON action on stdout.
+
+For knowledge ablations, set `--knowledge-mode adaptive|off|always` at initialization. Set `TTIR_CODEX_MODEL` to request a specific model with the default proposer. Each automated turn saves its input context, response, wall time and round cap. The default proposer also saves its exact prompts and requested model.
+
+For a multi-shape evaluation, declare the cases before running them, then run `ttir-harness summarize --manifest matrix.json`. Set `replay_seed` in the manifest to score one fresh measurement per case after selection. The JSON retains missing, failed and unfinished cases. The full-matrix geometric mean requires every declared case to have a comparable measurement. The [evaluation guide](docs/evaluation.md) includes a command-line replay of two published H100 LayerNorm cases and an ablation protocol.
 
 The [design and protocol](DESIGN.md) describe the method file, timing policy and saved evidence. The [replay proposer](examples/replay_agent.py) can retry proposals from your own compatible external run; it remeasures them on the device.
 
